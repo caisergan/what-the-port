@@ -69,7 +69,8 @@ final class BuildCacheStore: ObservableObject {
         let usual = ["Developer", "Projects", "Code", "src", "dev", "repos", "GitHub", "Documents/GitHub", "Sites", "Workspace",
                      ".codex/worktrees", "conductor/workspaces"].map { home + "/" + $0 }
         let detected = defaults.stringArray(forKey: Preferences.cacheDetectedFolders) ?? []
-        return Self.outermost((usual + detected).filter { FileManager.default.fileExists(atPath: $0) })
+        let cargo = BuildCacheScanner.cargoTargetDirectories(home: home)
+        return Self.outermost((usual + detected + cargo).filter { FileManager.default.fileExists(atPath: $0) })
     }
 
     func setFolders(_ folders: [String]) {
