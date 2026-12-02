@@ -187,7 +187,27 @@ enum BuildCacheScanner {
             let names = Set(entries.map(\.name))
             let rootProject = names.contains(".git") ? root : nil
             if rootProject == nil, let kind = directoryArtifactKind(root, names: names) {
+                if kind == .rust, cacheTagKind(root) == .rust {
+                    let profiles = entries.filter {
+                        $0.isDirectory && !$0.isDataless && !skipped($0.name) && !$0.name.hasPrefix(".") && $0.name != "tmp"
+                    }
+                    if !profiles.isEmpty {
+                        for profile in profiles {
+                            found.append(Candidate(path: root + "/" + profile.name, kind: .rust, project: root, needsIgnoreCheck: false))
+                        }
+                        continue
+                    }
+                }
                 found.append(Candidate(path: root, kind: kind, project: root, needsIgnoreCheck: false))
+                continue
+            }
+            if rootProject == nil, isCargoHome(root, names: names) {
+                for name in ["registry", "git"] where names.contains(name) {
+                    let path = root + "/" + name
+                    if cacheTagKind(path) == .rust {
+                        found.append(Candidate(path: path, kind: .rust, project: root, needsIgnoreCheck: false))
+                    }
+                }
                 continue
             }
             if let rootProject { repositories.append(rootProject) }
@@ -275,8 +295,29 @@ enum BuildCacheScanner {
         case "dist", "out", "coverage", "storybook-static", ".output":
             return siblings.contains("package.json") ? (.webBuild, true) : nil
         default:
+            if (name.hasPrefix(".next-") || name.hasPrefix(".next_")),
+               siblings.contains("package.json"),
+               isNextBuildDirectory(path) {
+                return (.next, false)
+            }
             return nil
         }
+    }
+
+    private static let nextBuildMarkers = [
+        "build-manifest.json", "routes-manifest.json", "prerender-manifest.json",
+        "app-build-manifest.json", "BUILD_ID", "required-server-files.json", "dev/build-manifest.json",
+    ]
+
+    /// Next.js projects with a custom `distDir` (such as `.next-dev`) write
+    /// standard Next.js manifest files inside it.
+    static func isNextBuildDirectory(_ directory: String) -> Bool {
+        nextBuildMarkers.contains { access(directory + "/" + $0, F_OK) == 0 }
+    }
+
+    private static func isCargoHome(_ path: String, names: Set<String>) -> Bool {
+        (names.contains("registry") && cacheTagKind(path + "/registry") == .rust)
+            || (names.contains("git") && cacheTagKind(path + "/git") == .rust)
     }
 
     private static let xcodeDerivedDataMarkers = [
@@ -355,6 +396,25 @@ enum BuildCacheScanner {
         return paths.filter { path in
             path != home && !path.hasPrefix(home + "/Library/") && seen.insert(path.lowercased()).inserted
         }
+    }
+
+    /// External Cargo `target-dir` paths plus `$CARGO_HOME` (when it holds Cargo's
+    /// tagged `registry` or `git` cache directories).
+    static func cargoCacheDirectories(home: String = NSHomeDirectory(),
+                                      environment: [String: String] = ProcessInfo.processInfo.environment) -> [String] {
+        var paths = cargoTargetDirectories(home: home, environment: environment)
+        let cargoHome: String
+        if let envHome = environment["CARGO_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envHome.isEmpty {
+            cargoHome = resolveCargoPath(envHome, relativeTo: nil, home: home) ?? (home + "/.cargo")
+        } else {
+            cargoHome = home + "/.cargo"
+        }
+        if cargoHome != home, !cargoHome.hasPrefix(home + "/Library/"),
+           cacheTagKind(cargoHome + "/registry") == .rust || cacheTagKind(cargoHome + "/git") == .rust {
+            paths.append(cargoHome)
+        }
+        var seen = Set<String>()
+        return paths.filter { seen.insert($0.lowercased()).inserted }
     }
 
     /// Reads `[build] target-dir = "..."` or top-level `build.target-dir = "..."` from Cargo config TOML.
@@ -625,12 +685,31 @@ enum BuildCacheScanner {
         return Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec))
     }
 
-    /// Folder modification time, checking Cargo's metadata files for Rust targets
-    /// so rebuilds inside existing profile folders update freshness and invalidate cached sizes.
+    /// Folder modification time, checking Cargo's metadata and profile folders for Rust
+    /// caches so rebuilds inside existing profile folders update freshness and invalidate cached sizes.
     private static func artifactModified(_ path: String, kind: ArtifactKind) -> Date? {
         guard let root = modified(path) else { return nil }
         guard kind == .rust else { return root }
-        return [root, modified(path + "/.rustc_info.json"), modified(path + "/.cargo-lock")].compactMap { $0 }.max()
+        let parent = (path as NSString).deletingLastPathComponent
+        let name = (path as NSString).lastPathComponent
+        var candidates: [Date?] = [
+            root,
+            modified(path + "/.rustc_info.json"),
+            modified(path + "/.cargo-lock"),
+            modified(path + "/deps"),
+            modified(path + "/.fingerprint"),
+            modified(path + "/incremental"),
+            modified(path + "/build"),
+            modified(path + "/cache"),
+            modified(path + "/src"),
+            modified(path + "/index"),
+            modified(path + "/checkouts"),
+            modified(path + "/db"),
+        ]
+        if name == "registry" || name == "git" {
+            candidates.append(modified(parent + "/.global-cache"))
+        }
+        return candidates.compactMap { $0 }.max()
     }
 
     // MARK: - Measuring
@@ -789,6 +868,7 @@ enum BuildCacheScanner {
         if let tagKind, tagKind == artifact.kind { return true }
         if artifact.kind == .cache { return false }
         let parent = (path as NSString).deletingLastPathComponent
+        if artifact.kind == .rust, cacheTagKind(parent) == .rust { return true }
         let siblings = Set((try? FileManager.default.contentsOfDirectory(atPath: parent)) ?? [])
         if let rule = classify(artifact.name, path: path, siblings: siblings) { return rule.kind == artifact.kind }
         if artifact.kind == .xcode { return isXcodeDerivedData(path) }
