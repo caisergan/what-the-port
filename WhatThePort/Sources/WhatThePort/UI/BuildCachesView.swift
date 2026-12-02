@@ -539,8 +539,8 @@ struct CacheProjectRow: View {
                         WorktreeLine(worktree: project, status: status, ports: ports, isSelected: isWorktreeSelected,
                                      label: L10n.text("Whole worktree"), toggle: toggleWorktree)
                     }
-                    ForEach(groups, id: \.name) { group in
-                        groupRow(group)
+                    ForEach(ArtifactGroup.grouped(project.artifacts), id: \.name) { group in
+                        CacheArtifactGroupRow(project: project, group: group, selection: selection, toggle: toggle)
                     }
                 }
                 .padding(.bottom, 6)
@@ -592,28 +592,41 @@ struct CacheProjectRow: View {
         }
         return L10n.format("%@ worktree", repository) + " · " + kinds
     }
+}
 
-    /// Artifacts with the same folder name, e.g. every `node_modules` in a monorepo.
-    private struct Group {
-        let name: String
-        let items: [BuildArtifact]
-        var size: UInt64 { items.reduce(0) { $0 + $1.size } }
-        var reclaimable: UInt64 { items.reduce(0) { $0 + $1.reclaimable } }
-    }
+/// Artifacts with the same folder name, e.g. every `node_modules` in a monorepo.
+struct ArtifactGroup {
+    let name: String
+    let items: [BuildArtifact]
+    var size: UInt64 { items.reduce(0) { $0 + $1.size } }
+    var reclaimable: UInt64 { items.reduce(0) { $0 + $1.reclaimable } }
 
-    private var groups: [Group] {
-        Dictionary(grouping: project.artifacts, by: \.name)
-            .map { Group(name: $0.key, items: $0.value) }
+    static func grouped(_ artifacts: [BuildArtifact]) -> [ArtifactGroup] {
+        Dictionary(grouping: artifacts, by: \.name)
+            .map { ArtifactGroup(name: $0.key, items: $0.value) }
             .sorted { $0.reclaimable == $1.reclaimable ? $0.name < $1.name : $0.reclaimable > $1.reclaimable }
     }
+}
 
-    private func groupRow(_ group: Group) -> some View {
-        let selected = group.items.filter { selection.contains($0.path) }.count
-        let label = group.items.count == 1
+/// One grouped cache line inside an expanded project or worktree.
+struct CacheArtifactGroupRow: View {
+    let project: CacheProject
+    let group: ArtifactGroup
+    let selection: Set<String>
+    var leading: CGFloat = 38
+    var trailing: CGFloat = 26
+    let toggle: ([BuildArtifact]) -> Void
+
+    private var selectedCount: Int { group.items.filter { selection.contains($0.path) }.count }
+    private var label: String {
+        group.items.count == 1
             ? project.relativePath(of: group.items[0])
             : L10n.format("%@ · %d folders", group.name, group.items.count)
-        return HStack(spacing: 0) {
-            Checkbox(isOn: selected == group.items.count, isMixed: selected > 0 && selected < group.items.count, size: 12)
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Checkbox(isOn: selectedCount == group.items.count, isMixed: selectedCount > 0 && selectedCount < group.items.count, size: 12)
                 .padding(.trailing, 10)
             Text(label)
                 .font(Theme.monoCaption)
@@ -634,8 +647,8 @@ struct CacheProjectRow: View {
                 .frame(width: 64, alignment: .trailing)
                 .help(sharedHelp(size: group.size, reclaimable: group.reclaimable))
         }
-        .padding(.leading, 38)
-        .padding(.trailing, 30)
+        .padding(.leading, leading)
+        .padding(.trailing, trailing)
         .frame(height: 24)
         .contentShape(Rectangle())
         .onTapGesture { toggle(group.items) }
@@ -806,6 +819,8 @@ struct WorktreeGroupRow: View {
     var pickWorktrees: ([CacheProject]) -> Void = { _ in }
     let expand: () -> Void
     @State private var isHovered = false
+    /// Member roots expanded to show their individual cache folders.
+    @State private var expandedMembers: Set<String> = []
 
     private var artifacts: [BuildArtifact] { group.artifacts }
 
@@ -933,37 +948,74 @@ struct WorktreeGroupRow: View {
     }
 
     /// One line per worktree, which picks the whole worktree; the main
-    /// repository's line names its caches and picks those instead.
+    /// repository's line names its caches and picks those instead. Members
+    /// with caches can expand to show and pick their individual cache folders.
     @ViewBuilder private func memberRow(_ member: CacheProject) -> some View {
-        if member.checkout != nil {
-            WorktreeLine(worktree: member, status: statuses[member.root], ports: ports[member.root] ?? [],
-                         isSelected: worktreeSelection.contains(member.root)) { toggleWorktree(member) }
-        } else {
-            let selected = member.artifacts.filter { selection.contains($0.path) }.count
-            HStack(spacing: 0) {
-                Checkbox(isOn: selected == member.artifacts.count, isMixed: selected > 0 && selected < member.artifacts.count, size: 12)
-                    .padding(.trailing, 10)
-                Text(member.name)
-                    .font(Theme.monoCaption)
-                    .foregroundStyle(Theme.text1.opacity(0.85))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(member.root)
-                Spacer(minLength: 8)
-                Text(cacheKinds(member.artifacts))
-                    .font(Theme.caption).foregroundStyle(Theme.text3)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .padding(.trailing, 8)
-                CacheSize(reclaimable: member.reclaimable, size: member.size, checkout: nil, hasCaches: true,
-                          font: Theme.monoCaption, color: Theme.text2)
+        let hasCaches = !member.artifacts.isEmpty
+        let memberExpanded = expandedMembers.contains(member.root)
+        let toggleExpand = {
+            withAnimation(.snappy(duration: 0.2)) {
+                if expandedMembers.contains(member.root) {
+                    expandedMembers.remove(member.root)
+                } else {
+                    expandedMembers.insert(member.root)
+                }
             }
-            .padding(.leading, 38)
-            .padding(.trailing, 30)
-            .frame(height: 24)
-            .contentShape(Rectangle())
-            .onTapGesture { toggle(member.artifacts) }
-            .environment(\.layoutDirection, .leftToRight)
+        }
+        VStack(spacing: 0) {
+            if member.checkout != nil {
+                WorktreeLine(worktree: member, status: statuses[member.root], ports: ports[member.root] ?? [],
+                             isSelected: worktreeSelection.contains(member.root),
+                             isExpanded: hasCaches ? memberExpanded : nil,
+                             toggle: { toggleWorktree(member) },
+                             expand: hasCaches ? toggleExpand : nil)
+            } else {
+                let selected = member.artifacts.filter { selection.contains($0.path) }.count
+                HStack(spacing: 0) {
+                    Checkbox(isOn: selected == member.artifacts.count, isMixed: selected > 0 && selected < member.artifacts.count, size: 12)
+                        .padding(.trailing, 10)
+                    Text(member.name)
+                        .font(Theme.monoCaption)
+                        .foregroundStyle(Theme.text1.opacity(0.85))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(member.root)
+                    Spacer(minLength: 8)
+                    Text(cacheKinds(member.artifacts))
+                        .font(Theme.caption).foregroundStyle(Theme.text3)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.trailing, 8)
+                    CacheSize(reclaimable: member.reclaimable, size: member.size, checkout: nil, hasCaches: true,
+                              font: Theme.monoCaption, color: Theme.text2)
+                    if hasCaches {
+                        Button(action: toggleExpand) {
+                            Image(systemName: memberExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundStyle(Theme.text3)
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(memberExpanded ? L10n.text("Less") : L10n.text("Show folders"))
+                    } else {
+                        Color.clear.frame(width: 22, height: 22)
+                    }
+                }
+                .padding(.leading, 38)
+                .padding(.trailing, 4)
+                .frame(height: 24)
+                .contentShape(Rectangle())
+                .onTapGesture { toggle(member.artifacts) }
+                .environment(\.layoutDirection, .leftToRight)
+            }
+            if hasCaches && memberExpanded {
+                ForEach(ArtifactGroup.grouped(member.artifacts), id: \.name) { artifactGroup in
+                    CacheArtifactGroupRow(project: member, group: artifactGroup, selection: selection,
+                                          leading: 56, trailing: 26, toggle: toggle)
+                }
+                .transition(.opacity)
+            }
         }
     }
 }
@@ -979,7 +1031,10 @@ struct WorktreeLine: View {
     let isSelected: Bool
     /// Shown instead of the worktree's name.
     var label: String?
+    /// Non-nil when the worktree's own caches can be expanded below this line.
+    var isExpanded: Bool?
     let toggle: () -> Void
+    var expand: (() -> Void)?
 
     private var reason: String? { Self.blockerText(status: status, ports: ports) }
     private var canPick: Bool { status != nil && reason == nil }
@@ -1007,9 +1062,22 @@ struct WorktreeLine: View {
                 .foregroundStyle(Theme.text2)
                 .frame(width: 64, alignment: .trailing)
                 .help(L10n.format("Removing the worktree frees %@: its checkout and caches. Its branch stays.", Format.diskBytes(worktree.footprint)))
+            if let expand, let isExpanded {
+                Button(action: expand) {
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(Theme.text3)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(isExpanded ? L10n.text("Less") : L10n.text("Show folders"))
+            } else {
+                Color.clear.frame(width: 22, height: 22)
+            }
         }
         .padding(.leading, 38)
-        .padding(.trailing, 30)
+        .padding(.trailing, 4)
         .frame(height: 24)
         .contentShape(Rectangle())
         .onTapGesture { if canPick || isSelected { toggle() } }

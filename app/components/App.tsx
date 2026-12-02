@@ -969,7 +969,8 @@ const checkState = (artifacts: Artifact[], selection: string[]) => {
 
 // One line in an expanded repository row (WorktreeGroupRow.memberRow). A
 // worktree's line picks the whole worktree, with what git warns about; the
-// main repository's line picks its caches.
+// main repository's line picks its caches. Members with caches can expand
+// to reveal and pick their individual cache folders.
 function WorktreeLine({
   member,
   open,
@@ -980,6 +981,8 @@ function WorktreeLine({
   blocker,
   warnings,
   toggleWorktree,
+  memberOpen,
+  onToggleExpand,
 }: {
   member: CacheProject
   open: boolean
@@ -990,6 +993,8 @@ function WorktreeLine({
   blocker: string | null
   warnings: string[]
   toggleWorktree: () => void
+  memberOpen?: boolean
+  onToggleExpand?: () => void
 }) {
   const isWorktree = member.checkout !== undefined
   const picked = demo.cacheSelection.includes(worktreeId(member))
@@ -999,7 +1004,7 @@ function WorktreeLine({
     <div
       role="button"
       tabIndex={open && canPick ? 0 : -1}
-      className={styles.cacheGroup}
+      className={`${styles.cacheGroup} ${styles.cacheGroupMember}`}
       aria-pressed={isWorktree ? picked : checkState(member.artifacts, demo.cacheSelection) === 'on'}
       onClick={canPick ? toggle : undefined}
       onKeyDown={(e) => {
@@ -1029,6 +1034,25 @@ function WorktreeLine({
       >
         {formatDisk(isWorktree ? worktreeFootprint(member) : reclaimable(member.artifacts))}
       </span>
+      {onToggleExpand ? (
+        <button
+          type="button"
+          className={`${styles.cacheChevron} ${styles.memberChevron}`}
+          data-open={memberOpen}
+          tabIndex={open ? 0 : -1}
+          aria-expanded={memberOpen}
+          aria-label={l.text(memberOpen ? 'Less' : 'Show folders')}
+          title={l.text(memberOpen ? 'Less' : 'Show folders')}
+          onClick={(e) => {
+            e.stopPropagation()
+            onToggleExpand()
+          }}
+        >
+          <Chevron direction="down" />
+        </button>
+      ) : (
+        <span className={styles.memberChevronSpacer} aria-hidden />
+      )}
     </div>
   )
 }
@@ -1057,6 +1081,7 @@ function CachesView({ demo, l }: { demo: Demo; l: Localizer }) {
   const [focus, setFocus] = useState<Kind | 'worktrees' | null>(null)
   const [hoveredRow, setHoveredRow] = useState<string | null>(null)
   const [expanded, setExpanded] = useState<string[]>([])
+  const [expandedMembers, setExpandedMembers] = useState<string[]>([])
   const [confirming, setConfirming] = useState(false)
   const [scanning, setScanning] = useState(false)
   const timer = useRef<ReturnType<typeof setTimeout>>()
@@ -1147,6 +1172,36 @@ function CachesView({ demo, l }: { demo: Demo; l: Localizer }) {
       : l.format('used %@ ago', l.duration(lastUsed, true))
   const toggleExpanded = (id: string, open: boolean) =>
     setExpanded((current) => (open ? current.filter((n) => n !== id) : [...current, id]))
+  const toggleMemberExpanded = (id: string, open: boolean) =>
+    setExpandedMembers((current) => (open ? current.filter((n) => n !== id) : [...current, id]))
+
+  const renderArtifacts = (list: Artifact[], isOpen: boolean, nested = false) =>
+    [...list]
+      .sort((a, b) => b.reclaimable - a.reclaimable)
+      .map((a) => (
+        <div
+          key={a.id}
+          role="button"
+          tabIndex={isOpen ? 0 : -1}
+          className={nested ? `${styles.cacheGroup} ${styles.cacheGroupNested}` : styles.cacheGroup}
+          onClick={() => demo.toggleCaches([a.id])}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault()
+              demo.toggleCaches([a.id])
+            }
+          }}
+        >
+          <Check state={checkState([a], demo.cacheSelection)} small />
+          <span className={`${styles.mono} ${styles.ellipsis}`}>
+            {a.count ? l.format('%@ · %d folders', a.path, a.count) : a.path}
+          </span>
+          {a.size > a.reclaimable * 2 && (
+            <span className={styles.t3}>{l.format('%@ shared', formatDisk(a.size - a.reclaimable))}</span>
+          )}
+          <span className={`${styles.mono} ${styles.t2} ${styles.cacheGroupSize}`}>{formatDisk(a.reclaimable)}</span>
+        </div>
+      ))
 
   const rescan = () => {
     setScanning(true)
@@ -1379,46 +1434,34 @@ function CachesView({ demo, l }: { demo: Demo; l: Localizer }) {
                       </button>
                     </div>
                   )}
-                  {(group ? members : project.checkout !== undefined ? [project] : []).map((member) => (
-                    <WorktreeLine
-                      key={member.name}
-                      member={member}
-                      label={group ? undefined : l.text('Whole worktree')}
-                      kinds={kindsOf(member.artifacts)}
-                      blocker={blocker(member)}
-                      warnings={warningsOf(member)}
-                      toggleWorktree={() => toggleWorktree(member)}
-                      open={open}
-                      demo={demo}
-                      l={l}
-                    />
-                  ))}
-                  {!group && [...project.artifacts]
-                        .sort((a, b) => b.reclaimable - a.reclaimable)
-                        .map((a) => (
-                          <div
-                            key={a.id}
-                            role="button"
-                            tabIndex={open ? 0 : -1}
-                            className={styles.cacheGroup}
-                            onClick={() => demo.toggleCaches([a.id])}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault()
-                                demo.toggleCaches([a.id])
-                              }
-                            }}
-                          >
-                            <Check state={checkState([a], demo.cacheSelection)} small />
-                            <span className={`${styles.mono} ${styles.ellipsis}`}>
-                              {a.count ? l.format('%@ · %d folders', a.path, a.count) : a.path}
-                            </span>
-                            {a.size > a.reclaimable * 2 && (
-                              <span className={styles.t3}>{l.format('%@ shared', formatDisk(a.size - a.reclaimable))}</span>
-                            )}
-                            <span className={`${styles.mono} ${styles.t2} ${styles.cacheGroupSize}`}>{formatDisk(a.reclaimable)}</span>
+                  {(group ? members : project.checkout !== undefined ? [project] : []).map((member) => {
+                    const memberKey = `${row.id}:${member.name}`
+                    const canExpandMember = !!group && member.artifacts.length > 0
+                    const memberOpen = expandedMembers.includes(memberKey)
+                    return (
+                      <div key={member.name} className={styles.worktreeMember}>
+                        <WorktreeLine
+                          member={member}
+                          label={group ? undefined : l.text('Whole worktree')}
+                          kinds={kindsOf(member.artifacts)}
+                          blocker={blocker(member)}
+                          warnings={warningsOf(member)}
+                          toggleWorktree={() => toggleWorktree(member)}
+                          open={open}
+                          demo={demo}
+                          l={l}
+                          memberOpen={canExpandMember ? memberOpen : undefined}
+                          onToggleExpand={canExpandMember ? () => toggleMemberExpanded(memberKey, memberOpen) : undefined}
+                        />
+                        {canExpandMember && (
+                          <div className={styles.collapsible} data-open={open && memberOpen}>
+                            <div>{renderArtifacts(member.artifacts, open && memberOpen, true)}</div>
                           </div>
-                        ))}
+                        )}
+                      </div>
+                    )
+                  })}
+                  {!group && renderArtifacts(project.artifacts, open)}
                 </div>
               </div>
             </div>

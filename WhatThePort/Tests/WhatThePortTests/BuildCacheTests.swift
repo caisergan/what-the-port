@@ -361,39 +361,120 @@ import Testing
     }
 
     /// A scanned root that itself carries Cargo's `CACHEDIR.TAG` (like `~/.cache/cargo-target`)
-    /// is recognized as Rust, tracks `.rustc_info.json` freshness, and deletes cleanly.
+    /// splits into its profile/target subdirectories (so `debug` can be deleted without wiping `native-dev`),
+    /// tracks freshness inside profile folders, and falls back to the root when flat.
     @Test func scansAndDeletesRootCargoTargetDirectory() throws {
         let base = (NSTemporaryDirectory() as NSString).appendingPathComponent("wtp-cargo-root-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(atPath: base) }
         let target = base + "/cargo-target"
-        try FileManager.default.createDirectory(atPath: target + "/debug", withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: target + "/debug/deps", withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: target + "/native-dev", withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: target + "/tmp", withIntermediateDirectories: true)
         let tag = """
         Signature: 8a477f597d28d172789f06886806bc55
         # This file is a cache directory tag created by cargo.
         """
         try tag.write(toFile: target + "/CACHEDIR.TAG", atomically: false, encoding: .utf8)
-        try String(repeating: "r", count: 32 * 1024).write(toFile: target + "/debug/app", atomically: false, encoding: .utf8)
+        try String(repeating: "r", count: 32 * 1024).write(toFile: target + "/debug/deps/app", atomically: false, encoding: .utf8)
+        try String(repeating: "n", count: 16 * 1024).write(toFile: target + "/native-dev/app", atomically: false, encoding: .utf8)
         try "{}".write(toFile: target + "/.rustc_info.json", atomically: false, encoding: .utf8)
 
-        // Make the folder look old while `.rustc_info.json` is recent.
+        // Make `debug` itself look old while `debug/deps` is recent.
         let oldDate = Date(timeIntervalSinceNow: -30 * 86_400)
         try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: target)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: target + "/debug")
 
         let projects = BuildCacheScanner.scan(roots: [target])
         let project = try #require(projects.first { $0.root == target })
-        let artifact = try #require(project.artifacts.first)
-        #expect(artifact.path == target)
-        #expect(artifact.kind == .rust)
-        #expect(artifact.size >= 32 * 1024)
-        #expect(Date().timeIntervalSince(project.lastUsed) < 60)
+        #expect(Set(project.artifacts.map(\.name)) == ["debug", "native-dev"])
+        let debug = try #require(project.artifacts.first { $0.name == "debug" })
+        let nativeDev = try #require(project.artifacts.first { $0.name == "native-dev" })
+        #expect(debug.kind == .rust && nativeDev.kind == .rust)
+        #expect(debug.size >= 32 * 1024 && nativeDev.size >= 16 * 1024)
+        #expect(Date().timeIntervalSince(debug.modified) < 60)
 
         // Also recognized as `.rust` when discovered beneath a parent root.
         let nested = BuildCacheScanner.scan(roots: [base])
         let nestedArtifact = try #require(nested.flatMap(\.artifacts).first { $0.path == target })
         #expect(nestedArtifact.kind == .rust)
 
-        #expect(BuildCacheScanner.remove(artifact, roots: [target]))
-        #expect(!FileManager.default.fileExists(atPath: target))
+        // Deleting `debug` frees it without touching `native-dev`.
+        #expect(BuildCacheScanner.remove(debug, roots: [target]))
+        #expect(!FileManager.default.fileExists(atPath: debug.path))
+        #expect(FileManager.default.fileExists(atPath: nativeDev.path))
+        #expect(FileManager.default.fileExists(atPath: target + "/CACHEDIR.TAG"))
+
+        // Flat Cargo target directory (no profile subdirs) still scans and deletes as a whole.
+        let flat = base + "/cargo-flat"
+        try FileManager.default.createDirectory(atPath: flat, withIntermediateDirectories: true)
+        try tag.write(toFile: flat + "/CACHEDIR.TAG", atomically: false, encoding: .utf8)
+        try "{}".write(toFile: flat + "/.rustc_info.json", atomically: false, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: flat)
+        let flatProjects = BuildCacheScanner.scan(roots: [flat])
+        let flatArtifact = try #require(flatProjects.first?.artifacts.first)
+        #expect(flatArtifact.path == flat && flatArtifact.kind == .rust)
+        #expect(Date().timeIntervalSince(flatArtifact.modified) < 60)
+        #expect(BuildCacheScanner.remove(flatArtifact, roots: [flat]))
+        #expect(!FileManager.default.fileExists(atPath: flat))
+    }
+
+    /// Cargo home (`~/.cargo`) exposes only its tagged `registry` and `git` cache
+    /// folders under one `.cargo` project, never touching `bin` or config files.
+    @Test func scansCargoHomeRegistryAndGitCaches() throws {
+        let fakeHome = (NSTemporaryDirectory() as NSString).appendingPathComponent("wtp-cargo-caches-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(atPath: fakeHome) }
+        let cargoHome = fakeHome + "/.cargo"
+        let tag = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n"
+        try FileManager.default.createDirectory(atPath: cargoHome + "/registry/src", withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: cargoHome + "/git/checkouts", withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: cargoHome + "/bin", withIntermediateDirectories: true)
+        try tag.write(toFile: cargoHome + "/registry/CACHEDIR.TAG", atomically: false, encoding: .utf8)
+        try tag.write(toFile: cargoHome + "/git/CACHEDIR.TAG", atomically: false, encoding: .utf8)
+        try String(repeating: "c", count: 16 * 1024).write(toFile: cargoHome + "/registry/src/crate.rs", atomically: false, encoding: .utf8)
+        try String(repeating: "g", count: 8 * 1024).write(toFile: cargoHome + "/git/checkouts/repo.rs", atomically: false, encoding: .utf8)
+        try "binary".write(toFile: cargoHome + "/bin/cargo-tool", atomically: false, encoding: .utf8)
+        try "cache".write(toFile: cargoHome + "/.global-cache", atomically: false, encoding: .utf8)
+
+        let discovered = BuildCacheScanner.cargoCacheDirectories(home: fakeHome, environment: [:])
+        #expect(discovered == [cargoHome])
+
+        let projects = BuildCacheScanner.scan(roots: discovered)
+        let project = try #require(projects.first { $0.root == cargoHome })
+        #expect(Set(project.artifacts.map(\.name)) == ["registry", "git"])
+        #expect(project.artifacts.allSatisfy { $0.kind == .rust })
+        let registry = try #require(project.artifacts.first { $0.name == "registry" })
+        #expect(BuildCacheScanner.remove(registry, roots: discovered))
+        #expect(!FileManager.default.fileExists(atPath: registry.path))
+        #expect(FileManager.default.fileExists(atPath: cargoHome + "/bin/cargo-tool"))
+    }
+
+    /// Custom Next.js `distDir` folders (such as `.next-dev` or `.next_e2e`) beside
+    /// `package.json` are recognized when they carry Next.js manifests, while lookalikes are ignored.
+    @Test func detectsCustomNextDistDirAndSkipsLookalikes() throws {
+        let root = (NSTemporaryDirectory() as NSString).appendingPathComponent("wtp-next-dist-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        func write(_ path: String, _ contents: String) throws {
+            let url = URL(fileURLWithPath: root + "/" + path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try contents.write(to: url, atomically: false, encoding: .utf8)
+        }
+        try write("web/package.json", "{}")
+        try write("web/.next-dev/build-manifest.json", "{}")
+        try write("web/.next-dev/cache/data", String(repeating: "a", count: 16 * 1024))
+        try write("web/.next_e2e/BUILD_ID", "abc123")
+        try write("web/.next-docs/README.md", "keep me")
+
+        let projects = BuildCacheScanner.scan(roots: [root])
+        let artifacts = projects.flatMap(\.artifacts)
+        let nextDev = try #require(artifacts.first { $0.path == root + "/web/.next-dev" })
+        let nextE2e = try #require(artifacts.first { $0.path == root + "/web/.next_e2e" })
+        #expect(nextDev.kind == .next && nextE2e.kind == .next)
+        #expect(nextDev.size >= 16 * 1024)
+        #expect(!artifacts.contains { $0.path == root + "/web/.next-docs" })
+
+        #expect(BuildCacheScanner.remove(nextDev, roots: [root]))
+        #expect(!FileManager.default.fileExists(atPath: nextDev.path))
+        #expect(FileManager.default.fileExists(atPath: root + "/web/.next-docs/README.md"))
     }
 
     /// Custom Xcode `-derivedDataPath` directories (e.g. `ios/build-sim`) are classified

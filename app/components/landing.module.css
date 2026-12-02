@@ -1930,13 +1930,19 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  padding-inline: 38px 30px;
+  padding-inline: 38px 26px;
   font-size: 11px;
   line-height: 14px;
   direction: ltr;
   cursor: default;
 }
-.cacheGroup:last-child { margin-bottom: 6px; }
+.cacheGroupMember { padding-inline-end: 4px; }
+.cacheGroupNested { padding-inline: 56px 26px; }
+.cacheGroup:last-child,
+.worktreeMember:last-child { margin-bottom: 6px; }
+.worktreeMember .cacheGroup:last-child { margin-bottom: 0; }
+.memberChevron { margin-inline-start: -10px; }
+.memberChevronSpacer { width: 22px; height: 22px; flex-shrink: 0; margin-inline-start: -10px; }
 .cacheGroup .t3 { flex-shrink: 0; margin-inline-start: auto; }
 .cacheGroupSize { width: 64px; flex-shrink: 0; margin-inline-start: auto; text-align: end; }
 .cacheGroup .t3 + .cacheGroupSize { margin-inline-start: 0; }
