@@ -186,6 +186,10 @@ enum BuildCacheScanner {
             guard let entries = lister.list(root) else { continue }
             let names = Set(entries.map(\.name))
             let rootProject = names.contains(".git") ? root : nil
+            if rootProject == nil, let kind = directoryArtifactKind(root, names: names) {
+                found.append(Candidate(path: root, kind: kind, project: root, needsIgnoreCheck: false))
+                continue
+            }
             if let rootProject { repositories.append(rootProject) }
             for entry in entries where entry.isDirectory && !entry.isDataless && !skipped(entry.name) {
                 let path = root + "/" + entry.name
@@ -219,9 +223,7 @@ enum BuildCacheScanner {
             guard let entries = lister.list(current.path) else { continue }
             let names = Set(entries.map(\.name))
             let isRepository = names.contains(".git")
-            if !isRepository, names.contains("CACHEDIR.TAG"), hasCacheTag(current.path) {
-                let name = (current.path as NSString).lastPathComponent
-                let kind: ArtifactKind = name == "target" ? .rust : name == ".build" ? .swift : .cache
+            if !isRepository, let kind = directoryArtifactKind(current.path, names: names) {
                 found.append(Candidate(path: current.path, kind: kind, project: current.project, needsIgnoreCheck: false))
                 continue
             }
@@ -277,12 +279,161 @@ enum BuildCacheScanner {
         }
     }
 
+    private static let xcodeDerivedDataMarkers = [
+        "ModuleCache.noindex", "Logs", "Index.noindex", "SDKStatCaches.noindex", "CompilationCache.noindex",
+    ]
+
+    /// Recognizes a directory from its own marker files: a valid `CACHEDIR.TAG`
+    /// (such as Cargo's shared `target-dir`) or a custom Xcode DerivedData folder.
+    private static func directoryArtifactKind(_ path: String, names: Set<String>) -> ArtifactKind? {
+        if names.contains("CACHEDIR.TAG"), let kind = cacheTagKind(path) { return kind }
+        if names.contains("Build"), names.contains("info.plist"),
+           xcodeDerivedDataMarkers.contains(where: names.contains),
+           isXcodeDerivedData(path) {
+            return .xcode
+        }
+        return nil
+    }
+
     /// https://bford.info/cachedir/: the file must start with this signature.
-    private static func hasCacheTag(_ directory: String) -> Bool {
-        guard let handle = FileHandle(forReadingAtPath: directory + "/CACHEDIR.TAG") else { return false }
+    /// Recognizes Cargo's `CACHEDIR.TAG` comment even when `target-dir` isn't named `target`.
+    static func cacheTagKind(_ directory: String) -> ArtifactKind? {
+        guard let handle = FileHandle(forReadingAtPath: directory + "/CACHEDIR.TAG") else { return nil }
         defer { try? handle.close() }
         let signature = "Signature: 8a477f597d28d172789f06886806bc55"
-        return handle.readData(ofLength: signature.utf8.count) == Data(signature.utf8)
+        let data = handle.readData(ofLength: 256)
+        guard data.starts(with: signature.utf8) else { return nil }
+        let name = (directory as NSString).lastPathComponent
+        if name == "target" { return .rust }
+        if name == ".build" { return .swift }
+        if String(decoding: data, as: UTF8.self).lowercased().contains("created by cargo") { return .rust }
+        return .cache
+    }
+
+    /// Xcode writes `info.plist` with `WorkspacePath` alongside `Build/` and
+    /// cache folders when `-derivedDataPath` points to a custom folder name.
+    static func isXcodeDerivedData(_ directory: String) -> Bool {
+        var info = stat()
+        guard lstat(directory + "/Build", &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { return false }
+        guard xcodeDerivedDataMarkers.contains(where: {
+            var marker = stat()
+            return lstat(directory + "/" + $0, &marker) == 0 && (marker.st_mode & S_IFMT) == S_IFDIR
+        }) else { return false }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: directory + "/info.plist")),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let workspace = plist["WorkspacePath"] as? String, !workspace.isEmpty else { return false }
+        return true
+    }
+
+    /// External Cargo `target-dir` paths from `CARGO_TARGET_DIR` and `~/.cargo/config.toml`
+    /// (or `$CARGO_HOME/config.toml` / `config`).
+    static func cargoTargetDirectories(home: String = NSHomeDirectory(),
+                                       environment: [String: String] = ProcessInfo.processInfo.environment) -> [String] {
+        var paths: [String] = []
+        if let envTarget = environment["CARGO_TARGET_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envTarget.isEmpty, let resolved = resolveCargoPath(envTarget, relativeTo: nil, home: home) {
+            paths.append(resolved)
+        }
+        let cargoHome: String
+        if let envHome = environment["CARGO_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envHome.isEmpty {
+            cargoHome = resolveCargoPath(envHome, relativeTo: nil, home: home) ?? (home + "/.cargo")
+        } else {
+            cargoHome = home + "/.cargo"
+        }
+        // Cargo prefers config.toml over config when both exist.
+        for filename in ["config.toml", "config"] {
+            let configPath = cargoHome + "/" + filename
+            if let contents = try? String(contentsOfFile: configPath, encoding: .utf8) {
+                if let configured = parseCargoTargetDir(contents),
+                   let resolved = resolveCargoPath(configured, relativeTo: home, home: home) {
+                    paths.append(resolved)
+                }
+                break
+            }
+        }
+        var seen = Set<String>()
+        return paths.filter { path in
+            path != home && !path.hasPrefix(home + "/Library/") && seen.insert(path.lowercased()).inserted
+        }
+    }
+
+    /// Reads `[build] target-dir = "..."` or top-level `build.target-dir = "..."` from Cargo config TOML.
+    static func parseCargoTargetDir(_ contents: String) -> String? {
+        var section: String?
+        for rawLine in contents.split(whereSeparator: \.isNewline) {
+            let line = stripTomlComment(String(rawLine)).trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            if line.hasPrefix("[") && line.hasSuffix("]") {
+                if line.hasPrefix("[[") && line.hasSuffix("]]") {
+                    section = String(line.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
+                } else {
+                    section = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+                }
+                continue
+            }
+            guard let equals = line.firstIndex(of: "=") else { continue }
+            let key = line[..<equals].trimmingCharacters(in: .whitespaces)
+            let matches = (section == "build" && key == "target-dir") || (section == nil && key == "build.target-dir")
+            guard matches else { continue }
+            let value = line[line.index(after: equals)...].trimmingCharacters(in: .whitespaces)
+            if let parsed = parseTomlString(value), !parsed.isEmpty { return parsed }
+        }
+        return nil
+    }
+
+    private static func stripTomlComment(_ line: String) -> String {
+        var inDouble = false, inSingle = false, escaped = false
+        for (index, character) in zip(line.indices, line) {
+            if inDouble {
+                if escaped { escaped = false }
+                else if character == "\\" { escaped = true }
+                else if character == "\"" { inDouble = false }
+            } else if inSingle {
+                if character == "'" { inSingle = false }
+            } else if character == "\"" {
+                inDouble = true
+            } else if character == "'" {
+                inSingle = true
+            } else if character == "#" {
+                return String(line[..<index])
+            }
+        }
+        return line
+    }
+
+    private static func parseTomlString(_ raw: String) -> String? {
+        if raw.hasPrefix("'"), raw.hasSuffix("'"), raw.count >= 2 {
+            return String(raw.dropFirst().dropLast())
+        }
+        guard raw.hasPrefix("\""), raw.hasSuffix("\""), raw.count >= 2 else { return nil }
+        var result = ""
+        var escaped = false
+        for character in raw.dropFirst().dropLast() {
+            if escaped {
+                switch character {
+                case "\\": result.append("\\")
+                case "\"": result.append("\"")
+                case "n": result.append("\n")
+                case "t": result.append("\t")
+                case "r": result.append("\r")
+                default: result.append(character)
+                }
+                escaped = false
+            } else if character == "\\" {
+                escaped = true
+            } else {
+                result.append(character)
+            }
+        }
+        return escaped ? nil : result
+    }
+
+    private static func resolveCargoPath(_ raw: String, relativeTo base: String?, home: String) -> String? {
+        if raw == "~" { return nil }
+        if raw.hasPrefix("~/") { return ((home + "/" + raw.dropFirst(2)) as NSString).standardizingPath }
+        if raw.hasPrefix("/") { return (raw as NSString).standardizingPath }
+        guard let base else { return nil }
+        return ((base + "/" + raw) as NSString).standardizingPath
     }
 
     // MARK: - Git
@@ -474,6 +625,14 @@ enum BuildCacheScanner {
         return Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec))
     }
 
+    /// Folder modification time, checking Cargo's metadata files for Rust targets
+    /// so rebuilds inside existing profile folders update freshness and invalidate cached sizes.
+    private static func artifactModified(_ path: String, kind: ArtifactKind) -> Date? {
+        guard let root = modified(path) else { return nil }
+        guard kind == .rust else { return root }
+        return [root, modified(path + "/.rustc_info.json"), modified(path + "/.cargo-lock")].compactMap { $0 }.max()
+    }
+
     // MARK: - Measuring
 
     /// Measures candidates in parallel, largest kinds first so totals settle early.
@@ -495,7 +654,7 @@ enum BuildCacheScanner {
                 lock.unlock()
                 guard index < queue.count else { return }
                 let candidate = queue[index]
-                guard let modified = modified(candidate.path) else { continue }
+                guard let modified = artifactModified(candidate.path, kind: candidate.kind) else { continue }
                 let artifact: BuildArtifact
                 if let previous = reuse[candidate.path], previous.kind == candidate.kind, previous.modified == modified {
                     artifact = previous
@@ -616,16 +775,24 @@ enum BuildCacheScanner {
         guard lstat(artifact.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { return false }
         let home = NSHomeDirectory()
         let path = (artifact.path as NSString).standardizingPath
-        guard path == artifact.path, path.split(separator: "/").count >= 4, path != home, !path.hasPrefix(home + "/Library/"),
-              roots.contains(where: { path.hasPrefix(($0 as NSString).standardizingPath + "/") }),
+        let tagKind = cacheTagKind(path)
+        let parts = path.split(separator: "/").count
+        guard path == artifact.path,
+              parts >= 4 || (parts >= 3 && tagKind != nil),
+              path != home, !path.hasPrefix(home + "/Library/"),
+              roots.contains(where: {
+                  let root = ($0 as NSString).standardizingPath
+                  return path == root || path.hasPrefix(root + "/")
+              }),
               // Someone's own repository, never output.
               access(path + "/.git", F_OK) != 0 else { return false }
-        if artifact.kind == .cache { return hasCacheTag(path) }
+        if let tagKind, tagKind == artifact.kind { return true }
+        if artifact.kind == .cache { return false }
         let parent = (path as NSString).deletingLastPathComponent
         let siblings = Set((try? FileManager.default.contentsOfDirectory(atPath: parent)) ?? [])
         if let rule = classify(artifact.name, path: path, siblings: siblings) { return rule.kind == artifact.kind }
-        // A tagged `target` or `.build` without its manifest beside it.
-        return hasCacheTag(path)
+        if artifact.kind == .xcode { return isXcodeDerivedData(path) }
+        return false
     }
 }
 

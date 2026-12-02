@@ -318,6 +318,130 @@ import Testing
         #expect(BuildCacheStore.outermost(["/a/b", "/a", "/c/", "/A", "/ab"]) == ["/a", "/ab", "/c"])
     }
 
+    /// Parses Cargo's global config (`~/.cargo/config.toml` / `CARGO_TARGET_DIR`)
+    /// so shared target folders outside project trees are discovered automatically.
+    @Test func discoversExternalCargoTargetDirectories() throws {
+        let toml = """
+        # Shared Cargo build cache
+        [net]
+        target-dir = "/wrong/section"
+
+        [build.nested]
+        target-dir = "/wrong/nested"
+
+        [build]
+        # target-dir = "/commented/out"
+        target-dir = "/Users/dev/.cache/cargo-target" # inline comment
+        """
+        #expect(BuildCacheScanner.parseCargoTargetDir(toml) == "/Users/dev/.cache/cargo-target")
+        #expect(BuildCacheScanner.parseCargoTargetDir("build.target-dir = '~/cargo-shared'\n") == "~/cargo-shared")
+        #expect(BuildCacheScanner.parseCargoTargetDir("[build]\ntarget-dir = '/tmp/rust#1'\n") == "/tmp/rust#1")
+
+        let fakeHome = (NSTemporaryDirectory() as NSString).appendingPathComponent("wtp-cargo-home-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(atPath: fakeHome) }
+        try FileManager.default.createDirectory(atPath: fakeHome + "/.cargo", withIntermediateDirectories: true)
+        try "[build]\ntarget-dir = \"~/.cache/cargo-target\"\n".write(toFile: fakeHome + "/.cargo/config.toml", atomically: false, encoding: .utf8)
+        try "[build]\ntarget-dir = \"~/.cache/ignored-legacy\"\n".write(toFile: fakeHome + "/.cargo/config", atomically: false, encoding: .utf8)
+
+        let fromConfig = BuildCacheScanner.cargoTargetDirectories(home: fakeHome, environment: [:])
+        #expect(fromConfig == [fakeHome + "/.cache/cargo-target"])
+
+        let withEnv = BuildCacheScanner.cargoTargetDirectories(
+            home: fakeHome,
+            environment: ["CARGO_TARGET_DIR": fakeHome + "/.cache/env-target"]
+        )
+        #expect(withEnv == [fakeHome + "/.cache/env-target", fakeHome + "/.cache/cargo-target"])
+
+        // Never returns home itself or paths inside ~/Library.
+        let blocked = BuildCacheScanner.cargoTargetDirectories(
+            home: fakeHome,
+            environment: ["CARGO_TARGET_DIR": fakeHome + "/Library/Caches/cargo"]
+        )
+        #expect(blocked == [fakeHome + "/.cache/cargo-target"])
+    }
+
+    /// A scanned root that itself carries Cargo's `CACHEDIR.TAG` (like `~/.cache/cargo-target`)
+    /// is recognized as Rust, tracks `.rustc_info.json` freshness, and deletes cleanly.
+    @Test func scansAndDeletesRootCargoTargetDirectory() throws {
+        let base = (NSTemporaryDirectory() as NSString).appendingPathComponent("wtp-cargo-root-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(atPath: base) }
+        let target = base + "/cargo-target"
+        try FileManager.default.createDirectory(atPath: target + "/debug", withIntermediateDirectories: true)
+        let tag = """
+        Signature: 8a477f597d28d172789f06886806bc55
+        # This file is a cache directory tag created by cargo.
+        """
+        try tag.write(toFile: target + "/CACHEDIR.TAG", atomically: false, encoding: .utf8)
+        try String(repeating: "r", count: 32 * 1024).write(toFile: target + "/debug/app", atomically: false, encoding: .utf8)
+        try "{}".write(toFile: target + "/.rustc_info.json", atomically: false, encoding: .utf8)
+
+        // Make the folder look old while `.rustc_info.json` is recent.
+        let oldDate = Date(timeIntervalSinceNow: -30 * 86_400)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: target)
+
+        let projects = BuildCacheScanner.scan(roots: [target])
+        let project = try #require(projects.first { $0.root == target })
+        let artifact = try #require(project.artifacts.first)
+        #expect(artifact.path == target)
+        #expect(artifact.kind == .rust)
+        #expect(artifact.size >= 32 * 1024)
+        #expect(Date().timeIntervalSince(project.lastUsed) < 60)
+
+        // Also recognized as `.rust` when discovered beneath a parent root.
+        let nested = BuildCacheScanner.scan(roots: [base])
+        let nestedArtifact = try #require(nested.flatMap(\.artifacts).first { $0.path == target })
+        #expect(nestedArtifact.kind == .rust)
+
+        #expect(BuildCacheScanner.remove(artifact, roots: [target]))
+        #expect(!FileManager.default.fileExists(atPath: target))
+    }
+
+    /// Custom Xcode `-derivedDataPath` directories (e.g. `ios/build-sim`) are classified
+    /// as Xcode caches instead of worktree checkouts, while unrelated folders with `Build/` are untouched.
+    @Test func detectsCustomXcodeDerivedDataAndSkipsLookalikes() throws {
+        let root = (NSTemporaryDirectory() as NSString).appendingPathComponent("wtp-xcode-dd-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        func write(_ path: String, _ contents: String) throws {
+            let url = URL(fileURLWithPath: root + "/" + path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try contents.write(to: url, atomically: false, encoding: .utf8)
+        }
+        let derivedPlist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+            <key>WorkspacePath</key>
+            <string>/tmp/App.xcworkspace</string>
+        </dict></plist>
+        """
+        let appPlist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key>
+            <string>com.example.app</string>
+        </dict></plist>
+        """
+        try write("app/ios/build-sim/info.plist", derivedPlist)
+        try write("app/ios/build-sim/Build/Products/app.bin", String(repeating: "x", count: 16 * 1024))
+        try write("app/ios/build-sim/ModuleCache.noindex/cache.pcm", "m")
+        // Lookalike without WorkspacePath must not be treated as DerivedData.
+        try write("app/ios/custom-dir/info.plist", appPlist)
+        try write("app/ios/custom-dir/Build/notes.txt", "keep")
+        try write("app/ios/custom-dir/Logs/log.txt", "keep")
+
+        let projects = BuildCacheScanner.scan(roots: [root])
+        let artifacts = projects.flatMap(\.artifacts)
+        let buildSim = try #require(artifacts.first { $0.path == root + "/app/ios/build-sim" })
+        #expect(buildSim.kind == .xcode)
+        #expect(buildSim.size >= 16 * 1024)
+        #expect(!artifacts.contains { $0.path == root + "/app/ios/custom-dir" })
+
+        #expect(BuildCacheScanner.remove(buildSim, roots: [root]))
+        #expect(!FileManager.default.fileExists(atPath: buildSim.path))
+        #expect(FileManager.default.fileExists(atPath: root + "/app/ios/custom-dir/Build/notes.txt"))
+    }
+
     /// A folder of small projects in the temporary folder.
     private struct Fixture {
         let root: String
